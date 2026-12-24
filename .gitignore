@@ -1,0 +1,17 @@
+# 构建产物
+build/
+*.apk
+*.aab
+
+# 签名密钥（绝不入库）
+*.keystore
+*.jks
+
+# 构建时生成的图标
+res/mipmap-*/ic_launcher.png
+
+# 系统/编辑器
+.DS_Store
+.idea/
+*.iml
+*.idsig
