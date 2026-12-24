@@ -478,79 +478,87 @@ public class MainActivity extends Activity {
     }
 
     // ---------- 动图转真 GIF ----------
-    // X 的动图是 MP4：先下载到缓存，逐帧抽图，再用 GifEncoder 编成 .gif 存进 下载/X提取
+    // X 的动图是 MP4：先下载到缓存，逐帧抽图，再用 GifEncoder 编成 .gif。
+    // 先转到临时文件、确认真的写进了帧，才存进 下载/X提取，绝不存空壳。
     private void saveAsGif(Media media, int index, Button btn) {
         if (btn != null) btn.setEnabled(false);
         final String name = "x_" + currentId + "_" + index + ".gif";
         status.setText("正在把动图转成 GIF…");
         new Thread(() -> {
             String error = null;
-            File tmp = null;
+            File tmp = null, tmpGif = null;
             try {
-                tmp = new File(getCacheDir(), "gif_src_" + index + ".mp4");
+                tmp = new File(getCacheDir(), "gif_src_" + index + "_" + System.currentTimeMillis() + ".mp4");
                 downloadToFile(media.url, tmp);
+                if (tmp.length() == 0) throw new Exception("动图下载下来是空的");
                 MediaMetadataRetriever r = new MediaMetadataRetriever();
-                r.setDataSource(tmp.getAbsolutePath());
+                android.os.ParcelFileDescriptor fd = android.os.ParcelFileDescriptor.open(
+                        tmp, android.os.ParcelFileDescriptor.MODE_READ_ONLY);
+                r.setDataSource(fd.getFileDescriptor());
                 long durMs = 0;
                 String d = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION);
                 if (d != null) durMs = Long.parseLong(d);
+                if (durMs <= 0 && media.duration > 0) durMs = (long) (media.duration * 1000);
                 int vw = media.width, vh = media.height;
                 String wStr = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH);
                 String hStr = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT);
                 if (wStr != null) vw = Integer.parseInt(wStr);
                 if (hStr != null) vh = Integer.parseInt(hStr);
+                String rot = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION);
+                if (("90".equals(rot) || "270".equals(rot)) && vw > 0 && vh > 0) {
+                    int t = vw; vw = vh; vh = t;
+                }
                 if (vw <= 0 || vh <= 0) throw new Exception("读不到动图尺寸");
-                // 宽度上限 480，保证 GIF 体积别太大；帧率 12fps，最多 150 帧
+                if (durMs <= 0) durMs = 3000;
+                // 宽度上限 480，帧率 12fps，最多 150 帧
                 int tw = Math.min(vw, 480);
                 int th = Math.max(2, (int) Math.round((double) vh * tw / vw));
                 double fps = 12.0;
                 int frames = (int) Math.max(2, Math.round(durMs / 1000.0 * fps));
                 if (frames > 150) {
-                    fps = 150000.0 / Math.max(1, durMs);
+                    fps = 150000.0 / durMs;
                     frames = 150;
                 }
                 int delayMs = (int) Math.round(1000.0 / fps);
-                OutputStream out = openGifOutput(name);
+                tmpGif = new File(getCacheDir(), "gif_out_" + index + "_" + System.currentTimeMillis() + ".gif");
+                int written = 0;
                 try {
+                    OutputStream out = new BufferedOutputStream(new FileOutputStream(tmpGif));
                     GifEncoder enc = new GifEncoder();
-                    enc.start(new BufferedOutputStream(out), tw, th, delayMs);
+                    enc.start(out, tw, th, delayMs);
                     for (int i = 0; i < frames; i++) {
                         long tUs = (long) (i * 1000000.0 / fps);
-                        Bitmap frame = null;
-                        if (Build.VERSION.SDK_INT >= 27) {
-                            frame = r.getScaledFrameAtTime(tUs,
-                                    MediaMetadataRetriever.OPTION_CLOSEST, tw, th);
-                        }
-                        if (frame == null) {
-                            Bitmap raw = r.getFrameAtTime(tUs,
-                                    MediaMetadataRetriever.OPTION_CLOSEST);
-                            if (raw != null) {
-                                frame = Bitmap.createScaledBitmap(raw, tw, th, true);
-                                if (frame != raw) raw.recycle();
-                            }
-                        }
+                        if (tUs >= durMs * 1000L) tUs = Math.max(0, durMs * 1000L - 1000);
+                        Bitmap frame = grabFrame(r, tUs, tw, th);
                         if (frame == null) continue;
-                        if (frame.getWidth() != tw || frame.getHeight() != th) {
-                            Bitmap scaled = Bitmap.createScaledBitmap(frame, tw, th, true);
-                            frame.recycle();
-                            frame = scaled;
-                        }
                         int[] pixels = new int[tw * th];
                         frame.getPixels(pixels, 0, tw, 0, 0, tw, th);
                         frame.recycle();
                         enc.addFrame(pixels);
+                        written++;
                         final int done = i + 1, total = frames;
                         ui.post(() -> status.setText("正在转 GIF… " + done + "/" + total + " 帧"));
                     }
                     enc.finish();
-                } finally {
                     out.close();
+                } finally {
                     r.release();
+                    fd.close();
                 }
+                if (written == 0) throw new Exception("一帧都没抽出来（这台手机的解码器不配合）");
+                // 确认有内容了，再存进 下载/X提取
+                OutputStream dest = openGifOutput(name);
+                java.io.FileInputStream in = new java.io.FileInputStream(tmpGif);
+                byte[] buf = new byte[16384];
+                int n;
+                while ((n = in.read(buf)) > 0) dest.write(buf, 0, n);
+                in.close();
+                dest.close();
             } catch (Exception e) {
-                error = e.getMessage();
+                error = e.getMessage() != null ? e.getMessage() : e.toString();
             } finally {
                 if (tmp != null) tmp.delete();
+                if (tmpGif != null) tmpGif.delete();
             }
             final String fError = error;
             ui.post(() -> {
@@ -563,6 +571,41 @@ public class MainActivity extends Activity {
                 }
             });
         }).start();
+    }
+
+    /** 多种抽帧方式轮着试：有些机型 OPTION_CLOSEST 直接返回空 */
+    private Bitmap grabFrame(MediaMetadataRetriever r, long tUs, int tw, int th) {
+        int[] options = {
+                MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                MediaMetadataRetriever.OPTION_PREVIOUS_SYNC,
+                MediaMetadataRetriever.OPTION_CLOSEST,
+                MediaMetadataRetriever.OPTION_NEXT_SYNC,
+        };
+        for (int opt : options) {
+            try {
+                Bitmap frame = null;
+                if (Build.VERSION.SDK_INT >= 27) {
+                    frame = r.getScaledFrameAtTime(tUs, opt, tw, th);
+                }
+                if (frame == null) {
+                    Bitmap raw = r.getFrameAtTime(tUs, opt);
+                    if (raw != null) {
+                        frame = Bitmap.createScaledBitmap(raw, tw, th, true);
+                        if (frame != raw) raw.recycle();
+                    }
+                }
+                if (frame != null) {
+                    if (frame.getWidth() != tw || frame.getHeight() != th) {
+                        Bitmap scaled = Bitmap.createScaledBitmap(frame, tw, th, true);
+                        frame.recycle();
+                        frame = scaled;
+                    }
+                    return frame;
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        return null;
     }
 
     private void downloadToFile(String url, File dest) throws Exception {
