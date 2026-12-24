@@ -5,17 +5,21 @@ import android.app.DownloadManager;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
+import android.content.ContentValues;
 import android.content.Intent;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.media.MediaMetadataRetriever;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.MediaStore;
 import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.View;
@@ -31,8 +35,12 @@ import android.widget.Toast;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.BufferedOutputStream;
 import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileOutputStream;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.io.InputStreamReader;
 import java.net.HttpURLConnection;
 import java.net.URL;
@@ -181,7 +189,7 @@ public class MainActivity extends Activity {
         root.addView(results);
 
         TextView tip = new TextView(this);
-        tip.setText("提示：下载的文件保存在「下载/X提取」文件夹。\n手机需要能正常访问 X（开着你的代理/VPN），否则接口和图片都连不上。\nX 上的动图本质是 MP4 视频，下载下来就是 MP4。");
+        tip.setText("提示：下载的文件保存在「下载/X提取」文件夹。\n手机需要能正常访问 X（开着你的代理/VPN），否则接口和图片都连不上。\nX 上的动图本质是 MP4，点「保存GIF」会自动转成真 .gif 文件。");
         tip.setTextSize(12);
         tip.setTextColor(SUB);
         tip.setPadding(0, dp(20), 0, 0);
@@ -271,8 +279,12 @@ public class MainActivity extends Activity {
                     lp.setMargins(0, dp(10), 0, dp(4));
                     results.addView(all, lp);
                     all.setOnClickListener(v -> {
-                        for (int i = 0; i < currentMedia.size(); i++) download(currentMedia.get(i), i + 1, false);
-                        toast("已开始下载全部，看通知栏进度");
+                        for (int i = 0; i < currentMedia.size(); i++) {
+                            Media m = currentMedia.get(i);
+                            if ("gif".equals(m.type)) saveAsGif(m, i + 1, null);
+                            else download(m, i + 1, false);
+                        }
+                        toast("已开始下载全部，动图会自动转 GIF");
                     });
                 }
                 for (int i = 0; i < fMedia.size(); i++) results.addView(mediaCard(fMedia.get(i), i + 1));
@@ -376,7 +388,7 @@ public class MainActivity extends Activity {
         loadThumb(media.thumb, img);
 
         String kind = "photo".equals(media.type) ? "图片（原图）"
-                : "gif".equals(media.type) ? "动图（MP4）" : "视频";
+                : "gif".equals(media.type) ? "动图（可转 GIF）" : "视频";
         StringBuilder info = new StringBuilder();
         info.append(index).append(". ").append(kind);
         if (media.width > 0) info.append("  ").append(media.width).append("×").append(media.height);
@@ -388,19 +400,26 @@ public class MainActivity extends Activity {
         label.setPadding(0, dp(10), 0, dp(10));
         card.addView(label);
 
+        boolean isGif = "gif".equals(media.type);
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
-        Button dl = makeButton("下载", true);
+        Button dl = makeButton(isGif ? "保存GIF" : "下载", true);
+        Button mp4 = isGif ? makeButton("存MP4", false) : null;
         Button copy = makeButton("复制直链", false);
         Button open = makeButton("打开", false);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         lp.setMargins(dp(3), 0, dp(3), 0);
         row.addView(dl, lp);
+        if (mp4 != null) row.addView(mp4, lp);
         row.addView(copy, lp);
         row.addView(open, lp);
         card.addView(row);
 
-        dl.setOnClickListener(v -> download(media, index, true));
+        dl.setOnClickListener(v -> {
+            if (isGif) saveAsGif(media, index, dl);
+            else download(media, index, true);
+        });
+        if (mp4 != null) mp4.setOnClickListener(v -> download(media, index, true));
         copy.setOnClickListener(v -> {
             ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
             if (cm != null) cm.setPrimaryClip(ClipData.newPlainText("x-media", media.url));
@@ -456,6 +475,127 @@ public class MainActivity extends Activity {
         } catch (Exception e) {
             toast("下载启动失败：" + e.getMessage());
         }
+    }
+
+    // ---------- 动图转真 GIF ----------
+    // X 的动图是 MP4：先下载到缓存，逐帧抽图，再用 GifEncoder 编成 .gif 存进 下载/X提取
+    private void saveAsGif(Media media, int index, Button btn) {
+        if (btn != null) btn.setEnabled(false);
+        final String name = "x_" + currentId + "_" + index + ".gif";
+        status.setText("正在把动图转成 GIF…");
+        new Thread(() -> {
+            String error = null;
+            File tmp = null;
+            try {
+                tmp = new File(getCacheDir(), "gif_src_" + index + ".mp4");
+                downloadToFile(media.url, tmp);
+                MediaMetadataRetriever r = new MediaMetadataRetriever();
+                r.setDataSource(tmp.getAbsolutePath());
+                long durMs = 0;
+                String d = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION);
+                if (d != null) durMs = Long.parseLong(d);
+                int vw = media.width, vh = media.height;
+                String wStr = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH);
+                String hStr = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT);
+                if (wStr != null) vw = Integer.parseInt(wStr);
+                if (hStr != null) vh = Integer.parseInt(hStr);
+                if (vw <= 0 || vh <= 0) throw new Exception("读不到动图尺寸");
+                // 宽度上限 480，保证 GIF 体积别太大；帧率 12fps，最多 150 帧
+                int tw = Math.min(vw, 480);
+                int th = Math.max(2, (int) Math.round((double) vh * tw / vw));
+                double fps = 12.0;
+                int frames = (int) Math.max(2, Math.round(durMs / 1000.0 * fps));
+                if (frames > 150) {
+                    fps = 150000.0 / Math.max(1, durMs);
+                    frames = 150;
+                }
+                int delayMs = (int) Math.round(1000.0 / fps);
+                OutputStream out = openGifOutput(name);
+                try {
+                    GifEncoder enc = new GifEncoder();
+                    enc.start(new BufferedOutputStream(out), tw, th, delayMs);
+                    for (int i = 0; i < frames; i++) {
+                        long tUs = (long) (i * 1000000.0 / fps);
+                        Bitmap frame = null;
+                        if (Build.VERSION.SDK_INT >= 27) {
+                            frame = r.getScaledFrameAtTime(tUs,
+                                    MediaMetadataRetriever.OPTION_CLOSEST, tw, th);
+                        }
+                        if (frame == null) {
+                            Bitmap raw = r.getFrameAtTime(tUs,
+                                    MediaMetadataRetriever.OPTION_CLOSEST);
+                            if (raw != null) {
+                                frame = Bitmap.createScaledBitmap(raw, tw, th, true);
+                                if (frame != raw) raw.recycle();
+                            }
+                        }
+                        if (frame == null) continue;
+                        if (frame.getWidth() != tw || frame.getHeight() != th) {
+                            Bitmap scaled = Bitmap.createScaledBitmap(frame, tw, th, true);
+                            frame.recycle();
+                            frame = scaled;
+                        }
+                        int[] pixels = new int[tw * th];
+                        frame.getPixels(pixels, 0, tw, 0, 0, tw, th);
+                        frame.recycle();
+                        enc.addFrame(pixels);
+                        final int done = i + 1, total = frames;
+                        ui.post(() -> status.setText("正在转 GIF… " + done + "/" + total + " 帧"));
+                    }
+                    enc.finish();
+                } finally {
+                    out.close();
+                    r.release();
+                }
+            } catch (Exception e) {
+                error = e.getMessage();
+            } finally {
+                if (tmp != null) tmp.delete();
+            }
+            final String fError = error;
+            ui.post(() -> {
+                if (btn != null) btn.setEnabled(true);
+                if (fError == null) {
+                    status.setText("GIF 已保存：下载/X提取/" + name);
+                    toast("GIF 保存好了\n下载/X提取/" + name);
+                } else {
+                    status.setText("转 GIF 失败：" + fError + "\n可以先点「存MP4」把原文件存下来。");
+                }
+            });
+        }).start();
+    }
+
+    private void downloadToFile(String url, File dest) throws Exception {
+        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+        c.setConnectTimeout(12000);
+        c.setReadTimeout(30000);
+        c.setRequestProperty("User-Agent", "Mozilla/5.0 (Android) XMediaExtract/1.2");
+        InputStream in = c.getInputStream();
+        OutputStream out = new BufferedOutputStream(new FileOutputStream(dest));
+        byte[] buf = new byte[16384];
+        int n;
+        while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+        out.close();
+        in.close();
+    }
+
+    private OutputStream openGifOutput(String name) throws Exception {
+        if (Build.VERSION.SDK_INT >= 29) {
+            ContentValues values = new ContentValues();
+            values.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
+            values.put(MediaStore.MediaColumns.MIME_TYPE, "image/gif");
+            values.put(MediaStore.MediaColumns.RELATIVE_PATH,
+                    Environment.DIRECTORY_DOWNLOADS + "/X提取");
+            Uri uri = getContentResolver().insert(
+                    MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+            if (uri == null) throw new Exception("创建文件失败");
+            OutputStream out = getContentResolver().openOutputStream(uri);
+            if (out == null) throw new Exception("打开文件失败");
+            return out;
+        }
+        File dir = new File(getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "X提取");
+        if (!dir.exists()) dir.mkdirs();
+        return new FileOutputStream(new File(dir, name));
     }
 
     // ---------- 网络 ----------
