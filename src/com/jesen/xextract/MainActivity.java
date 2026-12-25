@@ -796,18 +796,83 @@ public class MainActivity extends Activity {
         return null;
     }
 
+    private String lastDownloadDiag = "";
+
     private void downloadToFile(String url, File dest) throws Exception {
+        // 先按 App 身份下，文件头不对就换浏览器身份+Referer 重试
+        String[][] attempts = {
+                {"Mozilla/5.0 (Android) XMediaExtract/1.3", null},
+                {"Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Mobile Safari/537.36", "https://x.com/"},
+        };
+        Exception lastError = null;
+        for (String[] attempt : attempts) {
+            try {
+                downloadOnce(url, dest, attempt[0], attempt[1]);
+                if (looksLikeMp4(dest)) return;
+                lastError = new Exception("下载到的不是 MP4（" + lastDownloadDiag + "）");
+            } catch (Exception e) {
+                lastError = e;
+            }
+        }
+        throw lastError != null ? lastError : new Exception("下载失败");
+    }
+
+    private void downloadOnce(String url, File dest, String ua, String referer) throws Exception {
         HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
         c.setConnectTimeout(12000);
         c.setReadTimeout(30000);
-        c.setRequestProperty("User-Agent", "Mozilla/5.0 (Android) XMediaExtract/1.2");
+        c.setInstanceFollowRedirects(true);
+        c.setRequestProperty("User-Agent", ua);
+        if (referer != null) c.setRequestProperty("Referer", referer);
+        int code = c.getResponseCode();
+        String type = c.getContentType();
+        if (code < 200 || code >= 300) {
+            lastDownloadDiag = "HTTP " + code + ", " + type;
+            throw new Exception("下载被拒（" + lastDownloadDiag + "）");
+        }
         InputStream in = c.getInputStream();
         OutputStream out = new BufferedOutputStream(new FileOutputStream(dest));
         byte[] buf = new byte[16384];
         int n;
-        while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+        long total = 0;
+        while ((n = in.read(buf)) > 0) {
+            out.write(buf, 0, n);
+            total += n;
+        }
         out.close();
         in.close();
+        lastDownloadDiag = "HTTP " + code + ", " + type + ", " + total + "字节, 头=" + headHex(dest);
+    }
+
+    private boolean looksLikeMp4(File f) {
+        try {
+            java.io.FileInputStream in = new java.io.FileInputStream(f);
+            byte[] head = new byte[12];
+            int n = in.read(head);
+            in.close();
+            if (n < 12) return false;
+            // MP4 第 5-8 字节是 "ftyp"
+            return head[4] == 'f' && head[5] == 't' && head[6] == 'y' && head[7] == 'p';
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private String headHex(File f) {
+        try {
+            java.io.FileInputStream in = new java.io.FileInputStream(f);
+            byte[] head = new byte[16];
+            int n = in.read(head);
+            in.close();
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < n; i++) {
+                int b = head[i] & 255;
+                sb.append(b >= 32 && b < 127 ? (char) b : '.');
+            }
+            return sb.toString();
+        } catch (Exception e) {
+            return "?";
+        }
     }
 
     private OutputStream openGifOutput(String name) throws Exception {
