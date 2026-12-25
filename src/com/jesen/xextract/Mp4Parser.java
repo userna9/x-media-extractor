@@ -46,6 +46,31 @@ public class Mp4Parser {
         return out;
     }
 
+    /**
+     * MP4 里的样本是 AVCC 格式（4 字节长度前缀），
+     * 安卓 MediaCodec 只认 Annex B（00 00 00 01 起始码），喂之前逐个 NAL 转换。
+     */
+    public byte[] readSampleAnnexB(Sample s) {
+        byte[] raw = readSample(s);
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream(raw.length + 16);
+        int i = 0;
+        while (i + 4 <= raw.length) {
+            int nalLen = ((raw[i] & 255) << 24) | ((raw[i + 1] & 255) << 16)
+                    | ((raw[i + 2] & 255) << 8) | (raw[i + 3] & 255);
+            i += 4;
+            if (nalLen <= 0 || i + nalLen > raw.length) {
+                // 长度异常就把剩余原样带上，避免丢数据
+                out.write(0); out.write(0); out.write(0); out.write(1);
+                out.write(raw, i, raw.length - i);
+                break;
+            }
+            out.write(0); out.write(0); out.write(0); out.write(1);
+            out.write(raw, i, nalLen);
+            i += nalLen;
+        }
+        return out.toByteArray();
+    }
+
     private static class Track {
         boolean isVideo;
         long timescale = 0;
