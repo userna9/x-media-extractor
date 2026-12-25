@@ -18,6 +18,7 @@ import android.graphics.drawable.GradientDrawable;
 import android.media.Image;
 import android.media.MediaCodec;
 import android.media.MediaExtractor;
+import android.media.MediaCodecInfo;
 import android.media.MediaFormat;
 import android.media.MediaMetadataRetriever;
 import android.net.Uri;
@@ -82,6 +83,7 @@ public class MainActivity extends Activity {
     private String currentId = "";
     private final List<Media> currentMedia = new ArrayList<>();
     private final Map<Long, String> pendingDownloads = new HashMap<>();
+    private String lastCodecDiag = "";
 
     static class Media {
         String type;      // photo / video / gif
@@ -580,6 +582,7 @@ public class MainActivity extends Activity {
                     try {
                         written = decodeFramesWithCodec(tmp, tw, th, fps, frames, enc);
                     } catch (Exception codecError) {
+                        lastCodecDiag = "解码器报错:" + codecError.getMessage();
                         written = 0;
                     }
                     // 兜底：抽帧接口
@@ -604,7 +607,7 @@ public class MainActivity extends Activity {
                     r.release();
                     fd.close();
                 }
-                if (written == 0) throw new Exception("一帧都没抽出来（这台手机的解码器不配合）");
+                if (written == 0) throw new Exception("一帧都没抽出来（" + lastCodecDiag + "）");
                 // 确认有内容了，再存进 下载/X提取
                 OutputStream dest = openGifOutput(name);
                 java.io.FileInputStream in = new java.io.FileInputStream(tmpGif);
@@ -657,11 +660,15 @@ public class MainActivity extends Activity {
         }
         extractor.selectTrack(track);
         String mime = format.getString(MediaFormat.KEY_MIME);
+        // 关键：明确要求输出可读的 YUV420Flexible，否则很多机型给的是读不了的内部格式
+        format.setInteger(MediaFormat.KEY_COLOR_FORMAT,
+                MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible);
         MediaCodec codec = MediaCodec.createDecoderByType(mime);
         codec.configure(format, null, null, 0);
         codec.start();
 
         int written = 0;
+        int outBuffers = 0, nullImages = 0;
         long nextTargetUs = 0;
         long frameIntervalUs = (long) (1000000.0 / fps);
         boolean inputDone = false, outputDone = false;
@@ -689,8 +696,10 @@ public class MainActivity extends Activity {
                 int outIdx = codec.dequeueOutputBuffer(info, 10000);
                 if (outIdx >= 0) {
                     boolean eos = (info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0;
+                    if (info.size > 0) outBuffers++;
                     if (info.size > 0 && info.presentationTimeUs >= nextTargetUs) {
                         Image image = codec.getOutputImage(outIdx);
+                        if (image == null) nullImages++;
                         if (image != null) {
                             int[] pixels = yuvImageToRgb(image, tw, th);
                             image.close();
@@ -713,6 +722,7 @@ public class MainActivity extends Activity {
             codec.release();
             extractor.release();
         }
+        lastCodecDiag = "解码输出" + outBuffers + "帧,读不到图像" + nullImages + "帧";
         return written;
     }
 
