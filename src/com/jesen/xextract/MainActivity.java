@@ -4,14 +4,21 @@ import android.app.Activity;
 import android.app.DownloadManager;
 import android.content.ClipData;
 import android.content.ClipboardManager;
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.ContentValues;
 import android.content.Intent;
+import android.content.IntentFilter;
+import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.media.Image;
+import android.media.MediaCodec;
+import android.media.MediaExtractor;
+import android.media.MediaFormat;
 import android.media.MediaMetadataRetriever;
 import android.net.Uri;
 import android.os.Build;
@@ -41,6 +48,9 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.ByteBuffer;
+import java.util.HashMap;
+import java.util.Map;
 import java.io.InputStreamReader;
 import java.net.HttpURLConnection;
 import java.net.URL;
@@ -71,6 +81,7 @@ public class MainActivity extends Activity {
     private final Handler ui = new Handler(Looper.getMainLooper());
     private String currentId = "";
     private final List<Media> currentMedia = new ArrayList<>();
+    private final Map<Long, String> pendingDownloads = new HashMap<>();
 
     static class Media {
         String type;      // photo / video / gif
@@ -84,6 +95,44 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         buildUi();
+        // 安卓 13+ 没通知权限，DownloadManager 的通知栏进度就不显示
+        if (Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission("android.permission.POST_NOTIFICATIONS")
+                        != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 1);
+        }
+        BroadcastReceiver dlReceiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                long id = intent.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1);
+                String name = pendingDownloads.remove(id);
+                if (name == null) return;
+                boolean ok = false;
+                DownloadManager dm = (DownloadManager) getSystemService(Context.DOWNLOAD_SERVICE);
+                if (dm != null) {
+                    android.database.Cursor c = dm.query(
+                            new DownloadManager.Query().setFilterById(id));
+                    if (c != null && c.moveToFirst()) {
+                        int st = c.getInt(c.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS));
+                        ok = st == DownloadManager.STATUS_SUCCESSFUL;
+                    }
+                    if (c != null) c.close();
+                }
+                if (ok) {
+                    status.setText("下载完成：下载/X提取/" + name);
+                    toast("下载完成\n下载/X提取/" + name);
+                } else {
+                    status.setText("下载失败：" + name + "（检查网络/代理后重试）");
+                    toast("下载失败：" + name);
+                }
+            }
+        };
+        IntentFilter filter = new IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE);
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(dlReceiver, filter, Context.RECEIVER_EXPORTED);
+        } else {
+            registerReceiver(dlReceiver, filter);
+        }
         handleIntent(getIntent());
         if (TextUtils.isEmpty(input.getText())) autoFillFromClipboard(false);
     }
@@ -470,8 +519,9 @@ public class MainActivity extends Activity {
             req.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
             req.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, "X提取/" + name);
             DownloadManager dm = (DownloadManager) getSystemService(Context.DOWNLOAD_SERVICE);
-            if (dm != null) dm.enqueue(req);
-            if (toastIt) toast("开始下载，看通知栏进度\n保存在 下载/X提取/" + name);
+            if (dm != null) pendingDownloads.put(dm.enqueue(req), name);
+            status.setText("正在下载 " + name + " …");
+            if (toastIt) toast("开始下载 " + name + "\n完成后会提示，保存在 下载/X提取");
         } catch (Exception e) {
             toast("下载启动失败：" + e.getMessage());
         }
@@ -526,18 +576,27 @@ public class MainActivity extends Activity {
                     OutputStream out = new BufferedOutputStream(new FileOutputStream(tmpGif));
                     GifEncoder enc = new GifEncoder();
                     enc.start(out, tw, th, delayMs);
-                    for (int i = 0; i < frames; i++) {
-                        long tUs = (long) (i * 1000000.0 / fps);
-                        if (tUs >= durMs * 1000L) tUs = Math.max(0, durMs * 1000L - 1000);
-                        Bitmap frame = grabFrame(r, tUs, tw, th);
-                        if (frame == null) continue;
-                        int[] pixels = new int[tw * th];
-                        frame.getPixels(pixels, 0, tw, 0, 0, tw, th);
-                        frame.recycle();
-                        enc.addFrame(pixels);
-                        written++;
-                        final int done = i + 1, total = frames;
-                        ui.post(() -> status.setText("正在转 GIF… " + done + "/" + total + " 帧"));
+                    // 主方案：MediaCodec 逐帧解码（不依赖抽帧接口，兼容性最好）
+                    try {
+                        written = decodeFramesWithCodec(tmp, tw, th, fps, frames, enc);
+                    } catch (Exception codecError) {
+                        written = 0;
+                    }
+                    // 兜底：抽帧接口
+                    if (written == 0) {
+                        for (int i = 0; i < frames; i++) {
+                            long tUs = (long) (i * 1000000.0 / fps);
+                            if (tUs >= durMs * 1000L) tUs = Math.max(0, durMs * 1000L - 1000);
+                            Bitmap frame = grabFrame(r, tUs, tw, th);
+                            if (frame == null) continue;
+                            int[] pixels = new int[tw * th];
+                            frame.getPixels(pixels, 0, tw, 0, 0, tw, th);
+                            frame.recycle();
+                            enc.addFrame(pixels);
+                            written++;
+                            final int done = i + 1, total = frames;
+                            ui.post(() -> status.setText("正在转 GIF… " + done + "/" + total + " 帧"));
+                        }
                     }
                     enc.finish();
                     out.close();
@@ -571,6 +630,125 @@ public class MainActivity extends Activity {
                 }
             });
         }).start();
+    }
+
+    /**
+     * 用 MediaCodec 把 MP4 逐帧解出来，按目标帧率挑帧写进 GIF。
+     * 返回写入的帧数。解码器输出 YUV，手动转 RGB 并缩放采样。
+     */
+    private int decodeFramesWithCodec(File src, int tw, int th, double fps,
+                                      int maxFrames, GifEncoder enc) throws Exception {
+        MediaExtractor extractor = new MediaExtractor();
+        extractor.setDataSource(src.getAbsolutePath());
+        int track = -1;
+        MediaFormat format = null;
+        for (int i = 0; i < extractor.getTrackCount(); i++) {
+            MediaFormat f = extractor.getTrackFormat(i);
+            String mime = f.getString(MediaFormat.KEY_MIME);
+            if (mime != null && mime.startsWith("video/")) {
+                track = i;
+                format = f;
+                break;
+            }
+        }
+        if (track < 0 || format == null) {
+            extractor.release();
+            throw new Exception("找不到视频轨道");
+        }
+        extractor.selectTrack(track);
+        String mime = format.getString(MediaFormat.KEY_MIME);
+        MediaCodec codec = MediaCodec.createDecoderByType(mime);
+        codec.configure(format, null, null, 0);
+        codec.start();
+
+        int written = 0;
+        long nextTargetUs = 0;
+        long frameIntervalUs = (long) (1000000.0 / fps);
+        boolean inputDone = false, outputDone = false;
+        MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+        long deadline = System.currentTimeMillis() + 60000;
+        try {
+            while (!outputDone && written < maxFrames) {
+                if (System.currentTimeMillis() > deadline) break;
+                if (!inputDone) {
+                    int inIdx = codec.dequeueInputBuffer(10000);
+                    if (inIdx >= 0) {
+                        ByteBuffer inBuf = codec.getInputBuffer(inIdx);
+                        int size = extractor.readSampleData(inBuf, 0);
+                        if (size < 0) {
+                            codec.queueInputBuffer(inIdx, 0, 0, 0,
+                                    MediaCodec.BUFFER_FLAG_END_OF_STREAM);
+                            inputDone = true;
+                        } else {
+                            codec.queueInputBuffer(inIdx, 0, size,
+                                    extractor.getSampleTime(), 0);
+                            extractor.advance();
+                        }
+                    }
+                }
+                int outIdx = codec.dequeueOutputBuffer(info, 10000);
+                if (outIdx >= 0) {
+                    boolean eos = (info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0;
+                    if (info.size > 0 && info.presentationTimeUs >= nextTargetUs) {
+                        Image image = codec.getOutputImage(outIdx);
+                        if (image != null) {
+                            int[] pixels = yuvImageToRgb(image, tw, th);
+                            image.close();
+                            if (pixels != null) {
+                                enc.addFrame(pixels);
+                                written++;
+                                nextTargetUs = info.presentationTimeUs + frameIntervalUs;
+                                final int done = written, total = maxFrames;
+                                ui.post(() -> status.setText(
+                                        "正在转 GIF… " + done + "/" + total + " 帧"));
+                            }
+                        }
+                    }
+                    codec.releaseOutputBuffer(outIdx, false);
+                    if (eos) outputDone = true;
+                }
+            }
+        } finally {
+            try { codec.stop(); } catch (Exception ignored) {}
+            codec.release();
+            extractor.release();
+        }
+        return written;
+    }
+
+    /** YUV_420_888 的 Image 转成 tw×th 的 ARGB 数组（最近邻采样 + BT.601） */
+    private int[] yuvImageToRgb(Image image, int tw, int th) {
+        try {
+            int sw = image.getWidth(), sh = image.getHeight();
+            Image.Plane[] planes = image.getPlanes();
+            ByteBuffer yBuf = planes[0].getBuffer();
+            ByteBuffer uBuf = planes[1].getBuffer();
+            ByteBuffer vBuf = planes[2].getBuffer();
+            int yRow = planes[0].getRowStride(), yPix = planes[0].getPixelStride();
+            int uRow = planes[1].getRowStride(), uPix = planes[1].getPixelStride();
+            int vRow = planes[2].getRowStride(), vPix = planes[2].getPixelStride();
+            int[] pixels = new int[tw * th];
+            for (int y = 0; y < th; y++) {
+                int sy = Math.min(sh - 1, y * sh / th);
+                for (int x = 0; x < tw; x++) {
+                    int sx = Math.min(sw - 1, x * sw / tw);
+                    int yv = yBuf.get(sy * yRow + sx * yPix) & 255;
+                    int uvx = sx / 2, uvy = sy / 2;
+                    int uv = uBuf.get(uvy * uRow + uvx * uPix) & 255;
+                    int vv = vBuf.get(uvy * vRow + uvx * vPix) & 255;
+                    int r = (int) (1.164 * (yv - 16) + 1.596 * (vv - 128));
+                    int g = (int) (1.164 * (yv - 16) - 0.813 * (vv - 128) - 0.391 * (uv - 128));
+                    int b = (int) (1.164 * (yv - 16) + 2.018 * (uv - 128));
+                    r = Math.max(0, Math.min(255, r));
+                    g = Math.max(0, Math.min(255, g));
+                    b = Math.max(0, Math.min(255, b));
+                    pixels[y * tw + x] = 0xFF000000 | (r << 16) | (g << 8) | b;
+                }
+            }
+            return pixels;
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     /** 多种抽帧方式轮着试：有些机型 OPTION_CLOSEST 直接返回空 */
