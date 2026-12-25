@@ -581,6 +581,13 @@ public class MainActivity extends Activity {
                     // 主方案：MediaCodec 逐帧解码，三条数据源轮着试
                     // （有些机型读缓存文件会找不到轨道，流式/外部目录能绕开）
                     StringBuilder diag = new StringBuilder();
+                    try {
+                        written = decodeWithManualParser(tmp, tw, th, fps, frames, enc);
+                        diag.append("手动解析:").append(lastCodecDiag).append(" ");
+                    } catch (Exception manualError) {
+                        diag.append("手动解析报错:").append(manualError.getMessage()).append(" ");
+                        written = 0;
+                    }
                     String[] modes = {"流式", "外部目录", "缓存文件"};
                     for (int mode = 0; mode < 3 && written == 0; mode++) {
                         try {
@@ -640,6 +647,82 @@ public class MainActivity extends Activity {
                 }
             });
         }).start();
+    }
+
+    /**
+     * 手动解析 MP4 拆出 H.264 样本，直接喂 MediaCodec。
+     * 绕开系统 MediaExtractor（部分机型对正常 MP4 报 0 轨道）。
+     */
+    private int decodeWithManualParser(File src, int tw, int th, double fps,
+                                       int maxFrames, GifEncoder enc) throws Exception {
+        Mp4Parser parser = Mp4Parser.parse(src);
+        MediaFormat format = MediaFormat.createVideoFormat(
+                MediaFormat.MIMETYPE_VIDEO_AVC, parser.width, parser.height);
+        format.setByteBuffer("csd-0", ByteBuffer.wrap(parser.csd0));
+        if (parser.csd1 != null) format.setByteBuffer("csd-1", ByteBuffer.wrap(parser.csd1));
+        format.setInteger(MediaFormat.KEY_COLOR_FORMAT,
+                MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible);
+        MediaCodec codec = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
+        codec.configure(format, null, null, 0);
+        codec.start();
+
+        int written = 0, outBuffers = 0, nullImages = 0;
+        long nextTargetUs = 0;
+        long frameIntervalUs = (long) (1000000.0 / fps);
+        int sampleIdx = 0;
+        boolean inputDone = false, outputDone = false;
+        MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+        long deadline = System.currentTimeMillis() + 60000;
+        try {
+            while (!outputDone && written < maxFrames) {
+                if (System.currentTimeMillis() > deadline) break;
+                if (!inputDone) {
+                    int inIdx = codec.dequeueInputBuffer(10000);
+                    if (inIdx >= 0) {
+                        if (sampleIdx >= parser.samples.size()) {
+                            codec.queueInputBuffer(inIdx, 0, 0, 0,
+                                    MediaCodec.BUFFER_FLAG_END_OF_STREAM);
+                            inputDone = true;
+                        } else {
+                            Mp4Parser.Sample sample = parser.samples.get(sampleIdx++);
+                            ByteBuffer inBuf = codec.getInputBuffer(inIdx);
+                            inBuf.clear();
+                            inBuf.put(parser.readSample(sample));
+                            codec.queueInputBuffer(inIdx, 0, sample.size, sample.ptsUs, 0);
+                        }
+                    }
+                }
+                int outIdx = codec.dequeueOutputBuffer(info, 10000);
+                if (outIdx >= 0) {
+                    boolean eos = (info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0;
+                    if (info.size > 0) outBuffers++;
+                    if (info.size > 0 && info.presentationTimeUs >= nextTargetUs) {
+                        Image image = codec.getOutputImage(outIdx);
+                        if (image == null) nullImages++;
+                        if (image != null) {
+                            int[] pixels = yuvImageToRgb(image, tw, th);
+                            image.close();
+                            if (pixels != null) {
+                                enc.addFrame(pixels);
+                                written++;
+                                nextTargetUs = info.presentationTimeUs + frameIntervalUs;
+                                final int done = written, total = maxFrames;
+                                ui.post(() -> status.setText(
+                                        "正在转 GIF… " + done + "/" + total + " 帧"));
+                            }
+                        }
+                    }
+                    codec.releaseOutputBuffer(outIdx, false);
+                    if (eos) outputDone = true;
+                }
+            }
+        } finally {
+            try { codec.stop(); } catch (Exception ignored) {}
+            codec.release();
+        }
+        lastCodecDiag = "样本" + parser.samples.size() + "个,解码输出" + outBuffers
+                + "帧,读不到图像" + nullImages + "帧";
+        return written;
     }
 
     /**
