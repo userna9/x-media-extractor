@@ -4,7 +4,7 @@
 export LANG=C.UTF-8 LC_ALL=C.UTF-8
 set -e
 cd "$(dirname "$0")"
-VERSION="1.3"
+VERSION="1.3.1"
 
 # --- 定位 JDK ---
 if [ -n "$JAVA_HOME" ] && [ -x "$JAVA_HOME/bin/javac" ]; then
