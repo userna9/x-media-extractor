@@ -685,10 +685,11 @@ public class MainActivity extends Activity {
                             inputDone = true;
                         } else {
                             Mp4Parser.Sample sample = parser.samples.get(sampleIdx++);
+                            byte[] annexB = parser.readSampleAnnexB(sample);
                             ByteBuffer inBuf = codec.getInputBuffer(inIdx);
                             inBuf.clear();
-                            inBuf.put(parser.readSample(sample));
-                            codec.queueInputBuffer(inIdx, 0, sample.size, sample.ptsUs, 0);
+                            inBuf.put(annexB);
+                            codec.queueInputBuffer(inIdx, 0, annexB.length, sample.ptsUs, 0);
                         }
                     }
                 }
