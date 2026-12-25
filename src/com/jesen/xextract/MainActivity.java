@@ -578,13 +578,20 @@ public class MainActivity extends Activity {
                     OutputStream out = new BufferedOutputStream(new FileOutputStream(tmpGif));
                     GifEncoder enc = new GifEncoder();
                     enc.start(out, tw, th, delayMs);
-                    // 主方案：MediaCodec 逐帧解码（不依赖抽帧接口，兼容性最好）
-                    try {
-                        written = decodeFramesWithCodec(tmp, tw, th, fps, frames, enc);
-                    } catch (Exception codecError) {
-                        lastCodecDiag = "解码器报错:" + codecError.getMessage();
-                        written = 0;
+                    // 主方案：MediaCodec 逐帧解码，三条数据源轮着试
+                    // （有些机型读缓存文件会找不到轨道，流式/外部目录能绕开）
+                    StringBuilder diag = new StringBuilder();
+                    String[] modes = {"流式", "外部目录", "缓存文件"};
+                    for (int mode = 0; mode < 3 && written == 0; mode++) {
+                        try {
+                            written = decodeFramesWithCodec(tmp, media.url, mode, tw, th, fps, frames, enc);
+                            diag.append(modes[mode]).append(":").append(lastCodecDiag).append(" ");
+                        } catch (Exception codecError) {
+                            diag.append(modes[mode]).append("报错:").append(codecError.getMessage()).append(" ");
+                            written = 0;
+                        }
                     }
+                    lastCodecDiag = diag.toString().trim();
                     // 兜底：抽帧接口
                     if (written == 0) {
                         for (int i = 0; i < frames; i++) {
@@ -639,15 +646,37 @@ public class MainActivity extends Activity {
      * 用 MediaCodec 把 MP4 逐帧解出来，按目标帧率挑帧写进 GIF。
      * 返回写入的帧数。解码器输出 YUV，手动转 RGB 并缩放采样。
      */
-    private int decodeFramesWithCodec(File src, int tw, int th, double fps,
+    private int decodeFramesWithCodec(File src, String url, int mode, int tw, int th, double fps,
                                       int maxFrames, GifEncoder enc) throws Exception {
         MediaExtractor extractor = new MediaExtractor();
-        extractor.setDataSource(src.getAbsolutePath());
+        File extCopy = null;
+        if (mode == 0) {
+            // 流式：直接从网络读，不落文件
+            java.util.HashMap<String, String> headers = new java.util.HashMap<>();
+            headers.put("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126.0 Mobile Safari/537.36");
+            extractor.setDataSource(url, headers);
+        } else if (mode == 1) {
+            // 外部目录副本
+            extCopy = new File(getExternalFilesDir(null), "gif_src.mp4");
+            java.io.FileInputStream in = new java.io.FileInputStream(src);
+            OutputStream out = new BufferedOutputStream(new FileOutputStream(extCopy));
+            byte[] buf = new byte[16384];
+            int n;
+            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+            in.close();
+            out.close();
+            extractor.setDataSource(extCopy.getAbsolutePath());
+        } else {
+            extractor.setDataSource(src.getAbsolutePath());
+        }
         int track = -1;
         MediaFormat format = null;
+        StringBuilder trackInfo = new StringBuilder();
+        trackInfo.append("轨道").append(extractor.getTrackCount()).append("个");
         for (int i = 0; i < extractor.getTrackCount(); i++) {
             MediaFormat f = extractor.getTrackFormat(i);
             String mime = f.getString(MediaFormat.KEY_MIME);
+            trackInfo.append("[").append(mime).append("]");
             if (mime != null && mime.startsWith("video/")) {
                 track = i;
                 format = f;
@@ -656,7 +685,8 @@ public class MainActivity extends Activity {
         }
         if (track < 0 || format == null) {
             extractor.release();
-            throw new Exception("找不到视频轨道");
+            if (extCopy != null) extCopy.delete();
+            throw new Exception("找不到视频轨道(" + trackInfo + ",文件" + src.length() + "字节)");
         }
         extractor.selectTrack(track);
         String mime = format.getString(MediaFormat.KEY_MIME);
@@ -721,6 +751,7 @@ public class MainActivity extends Activity {
             try { codec.stop(); } catch (Exception ignored) {}
             codec.release();
             extractor.release();
+            if (extCopy != null) extCopy.delete();
         }
         lastCodecDiag = "解码输出" + outBuffers + "帧,读不到图像" + nullImages + "帧";
         return written;
